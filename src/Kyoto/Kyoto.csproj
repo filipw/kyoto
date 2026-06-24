@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Offline ONNX text classifiers and inference machinery for .NET. Ref-counted session pooling and ready-to-use model wrappers: the bundled Defender multi-head prompt-injection classifier (fine-tuned MiniLM-L6, ~22 MB, no download required), a generic DeBERTa-v3 binary classifier, the Opir multilingual content-safety classifier, and a GLiNER zero-shot span NER model. Framework-agnostic, fully offline.</Description>
+    <PackageId>Kyoto</PackageId>
+    <RootNamespace>Kyoto</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kyoto.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" />
+    <PackageReference Include="Microsoft.ML.Tokenizers" />
+  </ItemGroup>
+
+  <!-- Bundle the Defender model files into build/ so they propagate via MSBuild targets (transitive-safe) -->
+  <ItemGroup>
+    <None Include="../../models/minilm-prompt-injection/model_quantized.onnx"
+          Link="defender-model/model_quantized.onnx"
+          CopyToOutputDirectory="PreserveNewest"
+          Pack="true"
+          PackagePath="build/defender-model/" />
+    <None Include="../../models/minilm-prompt-injection/vocab.txt"
+          Link="defender-model/vocab.txt"
+          CopyToOutputDirectory="PreserveNewest"
+          Pack="true"
+          PackagePath="build/defender-model/" />
+  </ItemGroup>
+
+  <!-- MSBuild targets that copy model files to output - build/ for direct refs, buildTransitive/ for transitive refs -->
+  <ItemGroup>
+    <None Include="build/Kyoto.targets"
+          Pack="true"
+          PackagePath="build/" />
+    <None Include="buildTransitive/Kyoto.targets"
+          Pack="true"
+          PackagePath="buildTransitive/" />
+    <None Include="THIRD_PARTY_NOTICES.txt"
+          Pack="true"
+          PackagePath="/" />
+  </ItemGroup>
+</Project>
