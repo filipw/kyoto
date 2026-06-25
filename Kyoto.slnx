@@ -2,6 +2,9 @@
   <Folder Name="/src/">
     <Project Path="src/Kyoto/Kyoto.csproj" />
   </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/DefenderClassifier/DefenderClassifier.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Kyoto.Tests/Kyoto.Tests.csproj" />
   </Folder>

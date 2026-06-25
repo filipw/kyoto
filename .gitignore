@@ -427,3 +427,17 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+
+## downloaded BYO ONNX models (bundled Defender model under models/minilm-prompt-injection IS tracked)
+/models/gliner/
+/models/opir-multilang/
+/models/piguard/
+/models/deberta-v3-prompt-injection/
+models/env.sh
+/eng/models/
+
+## eng eval/benchmark caches
+eng/defender-sweep/.cache/
+eng/**/__pycache__/
+eng/**/.venv/
+CLAUDE.md
