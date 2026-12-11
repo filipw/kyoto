@@ -1,9 +1,9 @@
 #!/bin/bash
-# Downloads the GLiNER span NER ONNX model + mDeBERTa-v3 tokenizer + config for AgentGuard.Pii
-# (offline PERSON / LOCATION / ORGANIZATION / DATE_TIME detection).
+# Downloads the GLiNER span NER ONNX model + mDeBERTa-v3 tokenizer + config for Kyoto's
+# GlinerModelSession (offline zero-shot NER: person / location / organization / date ...).
 #
 # GLiNER (urchade/gliner_multi_pii-v1, mDeBERTa-v3 backbone, Apache-2.0) ships only PyTorch weights
-# upstream, so AgentGuard distributes an ONNX export (produced by eng/gliner-eval/export_onnx.py).
+# upstream, so Kyoto distributes an ONNX export (produced by eng/gliner-eval/export_onnx.py).
 # GLiNER is zero-shot: the entity labels are part of the runtime input, NOT a frozen taxonomy, so
 # there is no prefix.json - instead config.json carries the special-token ids and max span width the
 # C# recognizer needs to assemble the input. The SentencePiece tokenizer is the stock
@@ -17,7 +17,8 @@
 # Defaults to the fp16 build (~580 MB, max delta P(span) 0.0043 vs fp32). For the full fp32 model set
 #   GLINER_ONNX_URL=https://huggingface.co/filip-w/gliner-multi-pii-onnx/resolve/main/model.onnx
 #
-# After downloading, set environment variables for E2E tests (absolute paths printed at end).
+# After downloading, set the environment variables Kyoto's gated tests read (absolute paths are
+# printed at the end). ./bootstrap-models.sh gliner does both and writes them to models/env.sh.
 
 set -euo pipefail
 
@@ -58,7 +59,7 @@ else
 fi
 
 echo ""
-echo "Done. For E2E tests:"
-echo "  export AGENTGUARD_GLINER_ONNX_MODEL_PATH=\"$OUTPUT_DIR/model.onnx\""
-echo "  export AGENTGUARD_GLINER_TOKENIZER_PATH=\"$OUTPUT_DIR/spm.model\""
-echo "  export AGENTGUARD_GLINER_CONFIG_PATH=\"$OUTPUT_DIR/config.json\""
+echo "Done. For the gated tests:"
+echo "  export KYOTO_GLINER_ONNX_MODEL_PATH=\"$OUTPUT_DIR/model.onnx\""
+echo "  export KYOTO_GLINER_TOKENIZER_PATH=\"$OUTPUT_DIR/spm.model\""
+echo "  export KYOTO_GLINER_CONFIG_PATH=\"$OUTPUT_DIR/config.json\""

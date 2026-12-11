@@ -19,6 +19,9 @@ internal static class OnnxSessionFactory
         OnnxRuntimeShutdown.EnsureHookRegistered();
 
         using var options = new SessionOptions { LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR };
+        if (OnnxRuntimeSettings.IntraOpNumThreads is { } threads)
+            options.IntraOpNumThreads = threads;
+
         return new InferenceSession(modelPath, options);
     }
 }

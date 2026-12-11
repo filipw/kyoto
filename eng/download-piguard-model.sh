@@ -56,5 +56,5 @@ fi
 
 echo ""
 echo "Done. For E2E tests:"
-echo "  export AGENTGUARD_PIGUARD_ONNX_MODEL_PATH=\"$OUTPUT_DIR/model.onnx\""
-echo "  export AGENTGUARD_PIGUARD_TOKENIZER_PATH=\"$OUTPUT_DIR/spm.model\""
+echo "  export KYOTO_PIGUARD_ONNX_MODEL_PATH=\"$OUTPUT_DIR/model.onnx\""
+echo "  export KYOTO_PIGUARD_TOKENIZER_PATH=\"$OUTPUT_DIR/spm.model\""

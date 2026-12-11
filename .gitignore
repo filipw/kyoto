@@ -441,3 +441,4 @@ eng/defender-sweep/.cache/
 eng/**/__pycache__/
 eng/**/.venv/
 CLAUDE.md
+.DS_Store
