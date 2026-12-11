@@ -23,8 +23,8 @@ public class GlinerModelSessionPoolingTests
             var b = GlinerModelSession.Acquire(model, tokenizer, config, maxTokenLength: 384, maxSpanWidth: 12, maxChunkChars: 1200);
             try
             {
-                b.Should().BeSameAs(a, "the same key must return the pooled session");
-                GlinerModelSession.ActiveSessionCount.Should().Be(countAfterFirst, "a second acquire reuses the cached session");
+                b.Should().NotBeSameAs(a, "every acquire gets its own handle");
+                GlinerModelSession.ActiveSessionCount.Should().Be(countAfterFirst, "a second acquire reuses the loaded model");
             }
             finally
             {

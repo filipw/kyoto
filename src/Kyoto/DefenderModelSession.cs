@@ -22,9 +22,11 @@ public readonly record struct DefenderScore(float Main, float Aux);
 /// → two logits [main, aux] → temperature scaling → sigmoid → calibrated scores.
 /// Thread-safe: InferenceSession.Run() supports concurrent calls.
 /// <para>
-/// Sessions are shared process-wide via a reference-counted cache keyed by model files and
-/// calibration. Multiple rules pointing at the same model (e.g. several gated Defender rules at
-/// different thresholds) reuse one <see cref="InferenceSession"/>
+/// The loaded model is shared process-wide via a reference-counted cache keyed by the model files.
+/// Every <see cref="Acquire"/> returns its own handle carrying its own token limit and calibration,
+/// so several rules pointing at the same model (at different thresholds or temperatures) reuse one
+/// <see cref="InferenceSession"/>. Disposing a handle releases only that handle's reference, however
+/// often it is disposed.
 /// </para>
 /// </summary>
 /// <remarks>
@@ -32,39 +34,42 @@ public readonly record struct DefenderScore(float Main, float Aux);
 /// The model is a fine-tuned all-MiniLM-L6-v2 (~22 MB int8 quantized) with a dual classification head:
 /// a main injection head and an auxiliary "directed at human reader" head used for the veto rule.
 /// </remarks>
-public sealed class DefenderModelSession : IRefCountedSession
+public sealed class DefenderModelSession : IDisposable
 {
-    private readonly InferenceSession _session;
-    private readonly BertTokenizer _tokenizer;
+    private readonly RefCountedSessionPool<SessionKey, Core>.Lease _lease;
     private readonly int _maxTokenLength;
     private readonly float _temperatureT;
-    private readonly SessionKey? _cacheKey;
 
-    private readonly record struct SessionKey(string ModelPath, string VocabPath, int MaxTokenLength, float TemperatureT);
+    private readonly record struct SessionKey(string ModelPath, string VocabPath);
 
-    private static readonly RefCountedSessionPool<SessionKey, DefenderModelSession> _pool = new();
+    private static readonly RefCountedSessionPool<SessionKey, Core> _pool = new();
 
-    private DefenderModelSession(string modelPath, string vocabPath, int maxTokenLength, float temperatureT, SessionKey? cacheKey)
+    private DefenderModelSession(RefCountedSessionPool<SessionKey, Core>.Lease lease, int maxTokenLength, float temperatureT)
     {
-        _session = OnnxSessionFactory.Create(modelPath);
-        _tokenizer = BertTokenizer.Create(vocabPath, new BertOptions { LowerCaseBeforeTokenization = true });
+        _lease = lease;
         _maxTokenLength = maxTokenLength;
         _temperatureT = temperatureT;
-        _cacheKey = cacheKey;
     }
 
     /// <summary>
-    /// Returns a process-wide shared session for the given model, loading it on first use and
-    /// reusing it for subsequent callers. Reference-counted: balance each <see cref="Acquire"/>
-    /// with a <see cref="Dispose"/>; the underlying ONNX session is freed when the count reaches zero.
+    /// Returns a handle on the process-wide shared model, loading it on first use and reusing it for
+    /// subsequent callers. Reference-counted: dispose the handle when done; the underlying ONNX
+    /// session is freed when the last handle is disposed.
     /// </summary>
     public static DefenderModelSession Acquire(string modelPath, string vocabPath, int maxTokenLength, float temperatureT)
     {
-        var key = new SessionKey(modelPath, vocabPath, maxTokenLength, temperatureT);
-        return _pool.Acquire(key, () => new DefenderModelSession(modelPath, vocabPath, maxTokenLength, temperatureT, key));
+        ArgumentException.ThrowIfNullOrEmpty(modelPath);
+        ArgumentException.ThrowIfNullOrEmpty(vocabPath);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxTokenLength, 1);
+        if (float.IsNaN(temperatureT) || temperatureT <= 0f)
+            throw new ArgumentOutOfRangeException(nameof(temperatureT), temperatureT, "The calibration temperature must be a positive number.");
+
+        var key = new SessionKey(Path.GetFullPath(modelPath), Path.GetFullPath(vocabPath));
+        var lease = _pool.Acquire(key, () => new Core(key.ModelPath, key.VocabPath));
+        return new DefenderModelSession(lease, maxTokenLength, temperatureT);
     }
 
-    /// <summary>Number of distinct loaded sessions currently cached. For tests/diagnostics.</summary>
+    /// <summary>Number of distinct loaded models currently cached. For tests/diagnostics.</summary>
     public static int ActiveSessionCount => _pool.ActiveCount;
 
     /// <summary>
@@ -72,7 +77,8 @@ public sealed class DefenderModelSession : IRefCountedSession
     /// </summary>
     public DefenderScore Classify(string text)
     {
-        var encoded = _tokenizer.EncodeToIds(text, _maxTokenLength, out _, out _);
+        var core = _lease.GetResource(this);
+        var encoded = core.Tokenizer.EncodeToIds(text, _maxTokenLength, out _, out _);
         var seqLen = encoded.Count;
 
         var inputIds = new long[seqLen];
@@ -87,9 +93,9 @@ public sealed class DefenderModelSession : IRefCountedSession
         var inputIdsTensor = new DenseTensor<long>(inputIds, [1, seqLen]);
         var attentionMaskTensor = new DenseTensor<long>(attentionMask, [1, seqLen]);
 
-        var inputs = CreateNamedInputs(inputIdsTensor, attentionMaskTensor);
+        var inputs = CreateNamedInputs(core.Session, inputIdsTensor, attentionMaskTensor);
 
-        using var results = _session.Run(inputs);
+        using var results = core.Session.Run(inputs);
 
         // the multi-head model outputs two logits [main, aux] (tensor shape [1, 2]).
         // each is divided by the calibration temperature before sigmoid.
@@ -107,13 +113,14 @@ public sealed class DefenderModelSession : IRefCountedSession
         return new DefenderScore(main, aux);
     }
 
-    private List<NamedOnnxValue> CreateNamedInputs(
+    private static List<NamedOnnxValue> CreateNamedInputs(
+        InferenceSession session,
         DenseTensor<long> inputIds,
         DenseTensor<long> attentionMask)
     {
-        var inputs = new List<NamedOnnxValue>(_session.InputMetadata.Count);
+        var inputs = new List<NamedOnnxValue>(session.InputMetadata.Count);
 
-        foreach (var name in _session.InputMetadata.Keys)
+        foreach (var name in session.InputMetadata.Keys)
         {
             var tensor = name switch
             {
@@ -131,18 +138,26 @@ public sealed class DefenderModelSession : IRefCountedSession
     /// </summary>
     public static float Sigmoid(float x) => 1.0f / (1.0f + MathF.Exp(-x));
 
-    /// <summary>Releases this holder's reference; the pool frees the session at zero.</summary>
-    public void Dispose()
+    /// <summary>
+    /// Releases this handle's reference; the model is freed when the last handle is disposed.
+    /// Disposing a handle more than once has no further effect.
+    /// </summary>
+    public void Dispose() => _lease.Dispose();
+
+    // the shared, expensive part: one per set of model files
+    private sealed class Core : IDisposable
     {
-        if (_cacheKey is not { } key)
+        public Core(string modelPath, string vocabPath)
         {
-            // not from the shared cache (e.g. a directly-constructed instance) - dispose directly
-            _session.Dispose();
-            return;
+            // the cheap file first: if it fails, no native session has been created yet
+            Tokenizer = BertTokenizer.Create(vocabPath, new BertOptions { LowerCaseBeforeTokenization = true });
+            Session = OnnxSessionFactory.Create(modelPath);
         }
 
-        _pool.Release(key);
-    }
+        public InferenceSession Session { get; }
 
-    void IRefCountedSession.ReleaseResources() => _session.Dispose();
+        public BertTokenizer Tokenizer { get; }
+
+        public void Dispose() => Session.Dispose();
+    }
 }

@@ -57,6 +57,6 @@ fi
 
 echo ""
 echo "Done. For E2E tests:"
-echo "  export AGENTGUARD_OPIR_ONNX_MODEL_PATH=\"$OUTPUT_DIR/model.onnx\""
-echo "  export AGENTGUARD_OPIR_TOKENIZER_PATH=\"$OUTPUT_DIR/spm.model\""
-echo "  export AGENTGUARD_OPIR_PREFIX_PATH=\"$OUTPUT_DIR/prefix.json\""
+echo "  export KYOTO_OPIR_ONNX_MODEL_PATH=\"$OUTPUT_DIR/model.onnx\""
+echo "  export KYOTO_OPIR_TOKENIZER_PATH=\"$OUTPUT_DIR/spm.model\""
+echo "  export KYOTO_OPIR_PREFIX_PATH=\"$OUTPUT_DIR/prefix.json\""

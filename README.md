@@ -60,10 +60,37 @@ var spans = gliner.Predict("Jane Doe lives in Berlin.", ["person", "location"], 
 
 ## Session pooling
 
-`*ModelSession.Acquire(...)` returns a ref-counted handle keyed by the model files + parameters, so N
-callers on the same model share one `InferenceSession` (a ~22 MB Defender model is loaded once, not per
-rule). Dispose your handle to release your reference; the underlying session is freed when the last
-reference drops. This is the shared generic `RefCountedSessionPool<TKey,TSession>`.
+`*ModelSession.Acquire(...)` returns a handle on a model that is loaded once per set of model files and
+shared process-wide, so N callers on the same model share one `InferenceSession` (a ~22 MB Defender
+model is loaded once, not per rule). The parameters that are not files - token limits, the Defender
+temperature, GLiNER's span width and window size - belong to the handle, so callers with different
+settings still share the loaded model.
+
+Every `Acquire` returns its own handle. Disposing it releases that handle's reference and nothing
+else, however often it is disposed; the model is freed when the last handle is gone. Using a disposed
+handle throws `ObjectDisposedException`.
+
+`OnnxRuntimeSettings.IntraOpNumThreads` limits how many threads one inference call may use (default:
+ONNX Runtime's choice, all cores). Set it before the first model is loaded if you run many calls in
+parallel.
+
+## GLiNER notes
+
+- **Long texts.** A text that does not fit one forward pass is analyzed in overlapping windows, and
+  each span is decided by the window that has the most context around it, so an entity lying across a
+  window boundary is still returned whole and once. `Predict` takes a `CancellationToken`, checked
+  between windows.
+- **Words.** The text is split the way gliner's whitespace splitter does it (`\w+(?:[-_]\w+)*|\S`),
+  on Unicode code points. Indic words stay whole (spacing vowel signs are word characters), characters
+  outside the BMP are scored, and invisible format characters such as the soft hyphen do not break a
+  word. Scripts written without spaces (Chinese, Japanese, Thai) are still one "word" per clause - the
+  model can return the clause or nothing.
+- **Overlapping spans.** By default the output is flat: the best-scoring span wins and anything
+  overlapping it is dropped. `Predict(text, labels, threshold, flatNer: false)` also returns spans
+  nested inside, or containing, an accepted one (gliner's `flat_ner=False`) - useful for redaction,
+  where the union of everything the model is confident about should be covered.
+- **Span width.** A span is at most `max_width` words (12 in the published export, punctuation
+  included); a longer entity comes back in pieces.
 
 ## Tokenizers
 

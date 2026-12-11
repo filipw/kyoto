@@ -22,73 +22,47 @@ public readonly record struct OpirScore(float MaxProbability, string MaxLabel, I
 /// label. Decision is left to the caller (block iff max sigmoid >= threshold).
 /// Thread-safe: <see cref="InferenceSession.Run(IReadOnlyCollection{NamedOnnxValue})"/> supports concurrent calls.
 /// <para>
-/// Sessions are shared process-wide via a reference-counted cache keyed by the model/tokenizer/prefix
-/// files and max length, so multiple rules on the same model (e.g. gated rules at different
-/// thresholds) reuse one <see cref="InferenceSession"/>.
+/// The loaded model is shared process-wide via a reference-counted cache keyed by the
+/// model/tokenizer/prefix files. Every <see cref="Acquire"/> returns its own handle carrying its own
+/// token limit, so multiple rules on the same model reuse one <see cref="InferenceSession"/>.
+/// Disposing a handle releases only that handle's reference, however often it is disposed.
 /// </para>
 /// </summary>
-public sealed class OpirModelSession : IRefCountedSession
+public sealed class OpirModelSession : IDisposable
 {
-    private readonly InferenceSession _session;
-    private readonly SentencePieceTokenizer _tokenizer;
+    private readonly RefCountedSessionPool<SessionKey, Core>.Lease _lease;
     private readonly int _maxTokenLength;
-    private readonly long[] _prefixIds;
-    private readonly long _sepId;
     private readonly string[] _unsafeLabels;
-    private readonly int[] _unsafeIndices;
-    private readonly int _logitCount;
-    private readonly SessionKey? _cacheKey;
 
-    private readonly record struct SessionKey(string ModelPath, string TokenizerPath, string PrefixPath, int MaxTokenLength);
+    private readonly record struct SessionKey(string ModelPath, string TokenizerPath, string PrefixPath);
 
-    private static readonly RefCountedSessionPool<SessionKey, OpirModelSession> _pool = new();
+    private static readonly RefCountedSessionPool<SessionKey, Core> _pool = new();
 
-    private OpirModelSession(string modelPath, string tokenizerPath, string prefixPath, int maxTokenLength, SessionKey? cacheKey)
+    private OpirModelSession(RefCountedSessionPool<SessionKey, Core>.Lease lease, int maxTokenLength)
     {
-        _session = OnnxSessionFactory.Create(modelPath);
-
-        using (var tokenizerStream = File.OpenRead(tokenizerPath))
-        {
-            // content ids only - the frozen prefix supplies [CLS] and we append [SEP] ourselves.
-            // the default Create() would prepend a BOS token (id 1 == [CLS]), doubling it.
-            _tokenizer = SentencePieceTokenizer.Create(
-                tokenizerStream, addBeginningOfSentence: false, addEndOfSentence: false);
-        }
-
-        var prefix = OpirPrefix.Load(prefixPath);
-        _prefixIds = prefix.PrefixIds;
-        _sepId = prefix.SepId;
-        _logitCount = prefix.Labels.Length;
-
-        // the block decision is over the harm categories only; the "safe and benign" sentinel that
-        // GLiClass needs for calibration is baked into the graph but excluded here.
-        _unsafeLabels = prefix.UnsafeLabels;
-        _unsafeIndices = new int[_unsafeLabels.Length];
-        for (var i = 0; i < _unsafeLabels.Length; i++)
-        {
-            var idx = Array.IndexOf(prefix.Labels, _unsafeLabels[i]);
-            if (idx < 0)
-                throw new InvalidOperationException(
-                    $"prefix.json unsafe label '{_unsafeLabels[i]}' is not present in the labels array.");
-            _unsafeIndices[i] = idx;
-        }
-
+        _lease = lease;
         _maxTokenLength = maxTokenLength;
-        _cacheKey = cacheKey;
+        _unsafeLabels = lease.GetResource(this).UnsafeLabels;
     }
 
     /// <summary>
-    /// Returns a process-wide shared session for the given model, loading it on first use and
-    /// reusing it for subsequent callers. Reference-counted: balance each <see cref="Acquire"/>
-    /// with a <see cref="Dispose"/>; the underlying ONNX session is freed when the count reaches zero.
+    /// Returns a handle on the process-wide shared model, loading it on first use and reusing it for
+    /// subsequent callers. Reference-counted: dispose the handle when done; the underlying ONNX
+    /// session is freed when the last handle is disposed.
     /// </summary>
     public static OpirModelSession Acquire(string modelPath, string tokenizerPath, string prefixPath, int maxTokenLength)
     {
-        var key = new SessionKey(modelPath, tokenizerPath, prefixPath, maxTokenLength);
-        return _pool.Acquire(key, () => new OpirModelSession(modelPath, tokenizerPath, prefixPath, maxTokenLength, key));
+        ArgumentException.ThrowIfNullOrEmpty(modelPath);
+        ArgumentException.ThrowIfNullOrEmpty(tokenizerPath);
+        ArgumentException.ThrowIfNullOrEmpty(prefixPath);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxTokenLength, 1);
+
+        var key = new SessionKey(Path.GetFullPath(modelPath), Path.GetFullPath(tokenizerPath), Path.GetFullPath(prefixPath));
+        var lease = _pool.Acquire(key, () => new Core(key.ModelPath, key.TokenizerPath, key.PrefixPath));
+        return new OpirModelSession(lease, maxTokenLength);
     }
 
-    /// <summary>Number of distinct loaded sessions currently cached. For tests/diagnostics.</summary>
+    /// <summary>Number of distinct loaded models currently cached. For tests/diagnostics.</summary>
     internal static int ActiveSessionCount => _pool.ActiveCount;
 
     /// <summary>The harm categories the block decision is thresholded over (excludes the safe sentinel).</summary>
@@ -100,20 +74,21 @@ public sealed class OpirModelSession : IRefCountedSession
     /// </summary>
     public OpirScore Classify(string text)
     {
-        var (inputIds, attentionMask) = Tokenize(text);
+        var core = _lease.GetResource(this);
+        var (inputIds, attentionMask) = Tokenize(core, text);
 
         var inputIdsTensor = new DenseTensor<long>(inputIds, [1, inputIds.Length]);
         var attentionMaskTensor = new DenseTensor<long>(attentionMask, [1, attentionMask.Length]);
 
-        var inputs = CreateNamedInputs(inputIdsTensor, attentionMaskTensor);
+        var inputs = CreateNamedInputs(core.Session, inputIdsTensor, attentionMaskTensor);
 
-        using var results = _session.Run(inputs);
+        using var results = core.Session.Run(inputs);
         var logits = results[0].AsEnumerable<float>().ToArray();
 
-        if (logits.Length < _logitCount)
+        if (logits.Length < core.LogitCount)
         {
             throw new InvalidOperationException(
-                $"Opir model expected {_logitCount} output logits but got {logits.Length}. " +
+                $"Opir model expected {core.LogitCount} output logits but got {logits.Length}. " +
                 "Ensure the frozen-taxonomy opir-multilang model matches prefix.json.");
         }
 
@@ -122,7 +97,7 @@ public sealed class OpirModelSession : IRefCountedSession
         var maxIdx = 0;
         for (var i = 0; i < _unsafeLabels.Length; i++)
         {
-            probs[i] = Sigmoid(logits[_unsafeIndices[i]]);
+            probs[i] = Sigmoid(logits[core.UnsafeIndices[i]]);
             if (probs[i] > maxProb)
             {
                 maxProb = probs[i];
@@ -133,32 +108,35 @@ public sealed class OpirModelSession : IRefCountedSession
         return new OpirScore(maxProb, _unsafeLabels[maxIdx], probs);
     }
 
-    private (long[] InputIds, long[] AttentionMask) Tokenize(string text)
+    private (long[] InputIds, long[] AttentionMask) Tokenize(Core core, string text)
     {
-        // budget for the variable text: total - frozen prefix - trailing [SEP]
-        var textBudget = Math.Max(0, _maxTokenLength - _prefixIds.Length - 1);
-        var encoded = _tokenizer.EncodeToIds(text, textBudget, out string? _, out int _);
+        var prefixIds = core.PrefixIds;
 
-        var seqLen = _prefixIds.Length + encoded.Count + 1;
+        // budget for the variable text: total - frozen prefix - trailing [SEP]
+        var textBudget = Math.Max(0, _maxTokenLength - prefixIds.Length - 1);
+        var encoded = core.Tokenizer.EncodeToIds(text, textBudget, out string? _, out int _);
+
+        var seqLen = prefixIds.Length + encoded.Count + 1;
         var inputIds = new long[seqLen];
         var attentionMask = new long[seqLen];
 
-        _prefixIds.CopyTo(inputIds, 0);
+        prefixIds.CopyTo(inputIds, 0);
         for (var i = 0; i < encoded.Count; i++)
-            inputIds[_prefixIds.Length + i] = encoded[i];
-        inputIds[seqLen - 1] = _sepId;
+            inputIds[prefixIds.Length + i] = encoded[i];
+        inputIds[seqLen - 1] = core.SepId;
 
         Array.Fill(attentionMask, 1L);
         return (inputIds, attentionMask);
     }
 
-    private List<NamedOnnxValue> CreateNamedInputs(
+    private static List<NamedOnnxValue> CreateNamedInputs(
+        InferenceSession session,
         DenseTensor<long> inputIds,
         DenseTensor<long> attentionMask)
     {
-        var inputs = new List<NamedOnnxValue>(_session.InputMetadata.Count);
+        var inputs = new List<NamedOnnxValue>(session.InputMetadata.Count);
 
-        foreach (var name in _session.InputMetadata.Keys)
+        foreach (var name in session.InputMetadata.Keys)
         {
             var tensor = name switch
             {
@@ -174,19 +152,63 @@ public sealed class OpirModelSession : IRefCountedSession
     /// <summary>Sigmoid activation: maps a logit to a [0, 1] probability.</summary>
     internal static float Sigmoid(float x) => 1.0f / (1.0f + MathF.Exp(-x));
 
-    /// <summary>Releases this holder's reference; the pool frees the session at zero.</summary>
-    public void Dispose()
+    /// <summary>
+    /// Releases this handle's reference; the model is freed when the last handle is disposed.
+    /// Disposing a handle more than once has no further effect.
+    /// </summary>
+    public void Dispose() => _lease.Dispose();
+
+    // the shared, expensive part: one per set of model files
+    private sealed class Core : IDisposable
     {
-        if (_cacheKey is not { } key)
+        public Core(string modelPath, string tokenizerPath, string prefixPath)
         {
-            _session.Dispose();
-            return;
+            // the cheap files first: if one fails, no native session has been created yet
+            var prefix = OpirPrefix.Load(prefixPath);
+            PrefixIds = prefix.PrefixIds;
+            SepId = prefix.SepId;
+            LogitCount = prefix.Labels.Length;
+
+            // the block decision is over the harm categories only; the "safe and benign" sentinel that
+            // GLiClass needs for calibration is baked into the graph but excluded here.
+            UnsafeLabels = prefix.UnsafeLabels;
+            UnsafeIndices = new int[UnsafeLabels.Length];
+            for (var i = 0; i < UnsafeLabels.Length; i++)
+            {
+                var idx = Array.IndexOf(prefix.Labels, UnsafeLabels[i]);
+                if (idx < 0)
+                    throw new InvalidOperationException(
+                        $"prefix.json unsafe label '{UnsafeLabels[i]}' is not present in the labels array.");
+                UnsafeIndices[i] = idx;
+            }
+
+            using (var tokenizerStream = File.OpenRead(tokenizerPath))
+            {
+                // content ids only - the frozen prefix supplies [CLS] and we append [SEP] ourselves.
+                // the default Create() would prepend a BOS token (id 1 == [CLS]), doubling it.
+                Tokenizer = SentencePieceTokenizer.Create(
+                    tokenizerStream, addBeginningOfSentence: false, addEndOfSentence: false);
+            }
+
+            Session = OnnxSessionFactory.Create(modelPath);
         }
 
-        _pool.Release(key);
-    }
+        public InferenceSession Session { get; }
 
-    void IRefCountedSession.ReleaseResources() => _session.Dispose();
+        public SentencePieceTokenizer Tokenizer { get; }
+
+        public long[] PrefixIds { get; }
+
+        public long SepId { get; }
+
+        public string[] UnsafeLabels { get; }
+
+        public int[] UnsafeIndices { get; }
+
+        public int LogitCount { get; }
+
+        public void Dispose() => Session.Dispose();
+    }
 
     /// <summary>
     /// The frozen-taxonomy prefix metadata shipped alongside the model (<c>prefix.json</c>): the
