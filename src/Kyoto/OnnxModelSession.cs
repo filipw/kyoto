@@ -8,11 +8,16 @@ namespace Kyoto;
 /// <summary>
 /// Internal wrapper around ONNX Runtime inference session for prompt injection classification.
 /// Handles tokenization, tensor construction, inference, and softmax.
-/// Thread-safe: InferenceSession.Run() supports concurrent calls.
+/// Thread-safe: InferenceSession.Run() supports concurrent calls, and disposing this object while
+/// another thread classifies frees the model once that call is done.
 /// </summary>
 public sealed class OnnxModelSession : IDisposable
 {
-    private readonly InferenceSession _session;
+    // Every instance loads a model of its own (the key is a new object). The pool is what keeps the
+    // native session alive during a call and releases it at process exit.
+    private static readonly RefCountedSessionPool<object, InferenceSession> _pool = new();
+
+    private readonly RefCountedSessionPool<object, InferenceSession>.Lease _lease;
     private readonly Tokenizer _tokenizer;
     private readonly int _maxTokenLength;
     private readonly string[] _inputNames;
@@ -20,19 +25,22 @@ public sealed class OnnxModelSession : IDisposable
 
     public OnnxModelSession(string modelPath, Tokenizer tokenizer, int maxTokenLength)
     {
-        _session = OnnxSessionFactory.Create(modelPath);
+        _lease = _pool.Acquire(new object(), () => OnnxSessionFactory.Create(modelPath));
         _tokenizer = tokenizer;
         _maxTokenLength = maxTokenLength;
 
-        _inputNames = _session.InputMetadata.Keys.ToArray();
-        _outputNames = _session.OutputMetadata.Keys.ToArray();
+        var session = _lease.GetResource(this);
+        _inputNames = session.InputMetadata.Keys.ToArray();
+        _outputNames = session.OutputMetadata.Keys.ToArray();
     }
 
     /// <summary>
     /// Classifies the given text and returns (safeProb, injectionProb).
     /// </summary>
+    /// <exception cref="ObjectDisposedException">This object has been disposed, or the process is shutting down.</exception>
     public (float SafeProbability, float InjectionProbability) Classify(string text)
     {
+        using var usage = _lease.Use(this);
         var (inputIds, attentionMask) = Tokenize(text);
         var tokenTypeIds = new long[inputIds.Length]; // all zeros for single-segment
 
@@ -42,7 +50,7 @@ public sealed class OnnxModelSession : IDisposable
 
         var inputs = CreateNamedInputs(inputIdsTensor, attentionMaskTensor, tokenTypeIdsTensor);
 
-        using var results = _session.Run(inputs);
+        using var results = usage.Resource.Run(inputs);
         var logits = results[0].AsEnumerable<float>().ToArray();
 
         return Softmax(logits[0], logits[1]);
@@ -108,8 +116,6 @@ public sealed class OnnxModelSession : IDisposable
         return (exp0 / sum, exp1 / sum);
     }
 
-    public void Dispose()
-    {
-        _session.Dispose();
-    }
+    /// <summary>Frees the model, once no call that uses it is in progress.</summary>
+    public void Dispose() => _lease.Dispose();
 }

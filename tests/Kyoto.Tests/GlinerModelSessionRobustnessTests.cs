@@ -134,6 +134,28 @@ public class GlinerModelSessionRobustnessTests
     }
 
     [GlinerModelFact]
+    public async Task DisposingAHandleDuringAPrediction_ShouldLetThePredictionFinish()
+    {
+        // used to free the native session under the running thread and take the process down with it
+        var text = string.Concat(Enumerable.Repeat("Jane Doe moved to Berlin last week. ", 120));
+        using var started = new ManualResetEventSlim();
+        var session = Acquire();
+
+        var prediction = Task.Run(() =>
+        {
+            started.Set();
+            return session.Predict(text, Labels, 0.5f);
+        });
+        started.Wait();
+        await Task.Delay(300);
+        session.Dispose();
+
+        (await prediction).Count(s => s.Label == "person").Should().Be(120);
+        var act = () => session.Predict("Contact Jane Doe.", Labels, 0.5f);
+        act.Should().Throw<ObjectDisposedException>();
+    }
+
+    [GlinerModelFact]
     public void ShouldObserveCancellation_AndRejectANaNThreshold()
     {
         using var session = Acquire();

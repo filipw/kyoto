@@ -31,7 +31,8 @@ public readonly record struct NerSpan(int CharStart, int CharEnd, string Label, 
 /// model/tokenizer/config files. Every <see cref="Acquire"/> returns its own handle carrying its own
 /// length and width caps, so multiple recognizers on the same model reuse one
 /// <see cref="InferenceSession"/> whatever their caps are. Disposing a handle releases only that
-/// handle's reference, however often it is disposed.
+/// handle's reference, however often it is disposed. A prediction in progress keeps the model loaded
+/// until it is done, so a handle may be disposed while another thread is using it.
 /// </para>
 /// </summary>
 public sealed class GlinerModelSession : IDisposable
@@ -117,14 +118,15 @@ public sealed class GlinerModelSession : IDisposable
     /// the overlaps itself.
     /// </param>
     /// <param name="cancellationToken">Observed between forward passes.</param>
-    /// <exception cref="ObjectDisposedException">This handle has been disposed.</exception>
+    /// <exception cref="ObjectDisposedException">This handle has been disposed, or the process is shutting down.</exception>
     public IReadOnlyList<NerSpan> Predict(string text, IReadOnlyList<string> labels, float threshold, bool flatNer, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(labels);
         if (float.IsNaN(threshold))
             throw new ArgumentOutOfRangeException(nameof(threshold), "The threshold must be a number.");
 
-        var core = _lease.GetResource(this);
+        using var usage = _lease.Use(this);
+        var core = usage.Resource;
         if (string.IsNullOrEmpty(text) || labels.Count == 0)
             return [];
 
@@ -154,6 +156,7 @@ public sealed class GlinerModelSession : IDisposable
         for (var w = 0; w < windows.Count; w++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            usage.ThrowIfShuttingDown(this);
 
             candidates.Clear();
             ScoreWindow(core, words, windows[w], labels, labelSubwords, threshold, widthLimit, candidates);
@@ -647,7 +650,8 @@ public sealed class GlinerModelSession : IDisposable
     internal static float Sigmoid(float x) => 1.0f / (1.0f + MathF.Exp(-x));
 
     /// <summary>
-    /// Releases this handle's reference; the model is freed when the last handle is disposed.
+    /// Releases this handle's reference; the model is freed when the last handle is disposed and no
+    /// call that uses it is in progress.
     /// Disposing a handle more than once has no further effect.
     /// </summary>
     public void Dispose() => _lease.Dispose();
