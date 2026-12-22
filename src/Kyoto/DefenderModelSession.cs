@@ -77,7 +77,8 @@ public sealed class DefenderModelSession : IDisposable
     /// </summary>
     public DefenderScore Classify(string text)
     {
-        var core = _lease.GetResource(this);
+        using var usage = _lease.Use(this);
+        var core = usage.Resource;
         var encoded = core.Tokenizer.EncodeToIds(text, _maxTokenLength, out _, out _);
         var seqLen = encoded.Count;
 
@@ -139,7 +140,8 @@ public sealed class DefenderModelSession : IDisposable
     public static float Sigmoid(float x) => 1.0f / (1.0f + MathF.Exp(-x));
 
     /// <summary>
-    /// Releases this handle's reference; the model is freed when the last handle is disposed.
+    /// Releases this handle's reference; the model is freed when the last handle is disposed and no
+    /// call that uses it is in progress.
     /// Disposing a handle more than once has no further effect.
     /// </summary>
     public void Dispose() => _lease.Dispose();

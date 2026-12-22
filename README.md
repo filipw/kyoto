@@ -68,7 +68,9 @@ settings still share the loaded model.
 
 Every `Acquire` returns its own handle. Disposing it releases that handle's reference and nothing
 else, however often it is disposed; the model is freed when the last handle is gone. Using a disposed
-handle throws `ObjectDisposedException`.
+handle throws `ObjectDisposedException`. A handle may be disposed while another thread is using it: the
+call in progress finishes first. At process exit, calls in progress get up to five seconds to finish and
+no new ones start.
 
 `OnnxRuntimeSettings.IntraOpNumThreads` limits how many threads one inference call may use (default:
 ONNX Runtime's choice, all cores). Set it before the first model is loaded if you run many calls in

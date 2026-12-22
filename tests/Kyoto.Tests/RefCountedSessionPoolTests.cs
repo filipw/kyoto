@@ -83,6 +83,169 @@ public class RefCountedSessionPoolTests
     }
 
     [Fact]
+    public void ShouldKeepTheResource_UntilTheRunInProgressIsOver()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+        var lease = pool.Acquire("model", () => new Resource());
+
+        var usage = lease.Use(this);
+        lease.Dispose();
+
+        usage.Resource.DisposeCount.Should().Be(0, "freeing a native session while it runs crashes the process");
+        pool.ActiveCount.Should().Be(1);
+        var act = () => lease.Use(this);
+        act.Should().Throw<ObjectDisposedException>("a new run must not start on a disposed lease");
+
+        usage.Dispose();
+        usage.Resource.DisposeCount.Should().Be(1);
+        pool.ActiveCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Close_ShouldWaitForTheRunInProgress()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+        var lease = pool.Acquire("model", () => new Resource());
+        var usage = lease.Use(this);
+
+        var close = Task.Run(() => pool.Close(TimeSpan.FromSeconds(30)));
+        await Task.Delay(200);
+        usage.Resource.DisposeCount.Should().Be(0);
+        close.IsCompleted.Should().BeFalse();
+
+        usage.Dispose();
+        (await close.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue();
+        usage.Resource.DisposeCount.Should().Be(1);
+
+        lease.Dispose();
+        usage.Resource.DisposeCount.Should().Be(1);
+        var use = () => lease.Use(this);
+        use.Should().Throw<ObjectDisposedException>();
+        var acquire = () => pool.Acquire("model", () => new Resource());
+        acquire.Should().Throw<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public void Close_ShouldLeaveAResourceAlone_WhenItsRunDoesNotEnd()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+        var busy = pool.Acquire("busy", () => new Resource()).Use(this);
+        var idle = pool.Acquire("idle", () => new Resource()).GetResource(this);
+
+        pool.Close(TimeSpan.FromMilliseconds(20)).Should().BeFalse();
+
+        busy.Resource.DisposeCount.Should().Be(0);
+        idle.DisposeCount.Should().Be(1);
+    }
+
+    [Fact]
+    public void ShouldNeverRunADisposedResource_UnderConcurrentUseAndDispose()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+
+        Parallel.For(0, 2000, _ =>
+        {
+            var lease = pool.Acquire("model", () => new Resource());
+            Parallel.Invoke(lease.Dispose, () =>
+            {
+                try
+                {
+                    using var usage = lease.Use(this);
+                    usage.Resource.DisposeCount.Should().Be(0);
+                    Thread.Yield();
+                    usage.Resource.DisposeCount.Should().Be(0);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // disposed before the run began
+                }
+            });
+        });
+
+        pool.ActiveCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ALoadInProgress_ShouldNotHoldUpOtherResources()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+        var lease = pool.Acquire("loaded", () => new Resource());
+        using var loading = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+
+        var load = Task.Run(() => pool.Acquire("slow", () =>
+        {
+            loading.Set();
+            finish.Wait();
+            return new Resource();
+        }));
+        loading.Wait();
+
+        // would deadlock if the load held the pool's lock
+        await Task.Run(() => lease.Use(this).Dispose()).WaitAsync(TimeSpan.FromSeconds(10));
+
+        // closing waits for the load too, and then frees what it loaded
+        pool.Close(TimeSpan.FromMilliseconds(20)).Should().BeFalse();
+        finish.Set();
+        var slow = (await load.WaitAsync(TimeSpan.FromSeconds(10))).GetResource(this);
+        pool.Close(TimeSpan.FromSeconds(10)).Should().BeTrue();
+        slow.DisposeCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task ConcurrentAcquires_ShouldLoadOnce_AndAllSeeAFailure()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+        var loads = 0;
+        Resource Load()
+        {
+            Interlocked.Increment(ref loads);
+            Thread.Sleep(50);
+            return new Resource();
+        }
+
+        var leases = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => pool.Acquire("model", Load))));
+        loads.Should().Be(1);
+        leases.Select(l => l.GetResource(this)).Distinct().Should().ContainSingle();
+        foreach (var lease in leases)
+            lease.Dispose();
+        pool.ActiveCount.Should().Be(0);
+
+        var failures = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            Record.Exception(() => pool.Acquire("model", () => throw new InvalidDataException("bad model"))))));
+        failures.Should().OnlyContain(e => e is InvalidDataException);
+        pool.ActiveCount.Should().Be(0);
+        pool.Acquire("model", Load).GetResource(this).DisposeCount.Should().Be(0, "the next caller loads it anew");
+    }
+
+    [Fact]
+    public void ARunThatStopsAtShutdown_ShouldGiveUpItsReferenceOnce()
+    {
+        var pool = new RefCountedSessionPool<string, Resource>();
+        var usage = pool.Acquire("model", () => new Resource()).Use(this);
+        pool.Close(TimeSpan.Zero).Should().BeFalse();
+
+        Closing(usage).Should().BeTrue();
+        usage.Dispose();
+
+        pool.Close(TimeSpan.Zero).Should().BeTrue();
+        usage.Resource.DisposeCount.Should().Be(1);
+    }
+
+    private bool Closing(RefCountedSessionPool<string, Resource>.Usage usage)
+    {
+        try
+        {
+            usage.ThrowIfShuttingDown(this);
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return true;
+        }
+    }
+
+    [Fact]
     public void ShouldCacheNothing_WhenTheFactoryThrows()
     {
         var pool = new RefCountedSessionPool<string, Resource>();

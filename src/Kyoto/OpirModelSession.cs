@@ -74,7 +74,8 @@ public sealed class OpirModelSession : IDisposable
     /// </summary>
     public OpirScore Classify(string text)
     {
-        var core = _lease.GetResource(this);
+        using var usage = _lease.Use(this);
+        var core = usage.Resource;
         var (inputIds, attentionMask) = Tokenize(core, text);
 
         var inputIdsTensor = new DenseTensor<long>(inputIds, [1, inputIds.Length]);
@@ -153,7 +154,8 @@ public sealed class OpirModelSession : IDisposable
     internal static float Sigmoid(float x) => 1.0f / (1.0f + MathF.Exp(-x));
 
     /// <summary>
-    /// Releases this handle's reference; the model is freed when the last handle is disposed.
+    /// Releases this handle's reference; the model is freed when the last handle is disposed and no
+    /// call that uses it is in progress.
     /// Disposing a handle more than once has no further effect.
     /// </summary>
     public void Dispose() => _lease.Dispose();
